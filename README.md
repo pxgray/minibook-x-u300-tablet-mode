@@ -74,10 +74,11 @@ sudo pacman -S acpica acpi_call-dkms evtest
 sudo modprobe acpi_call
 ```
 
-`acpi_call` also needs to be loaded at boot (e.g. an entry in
-`/etc/modules-load.d/`) for the daemon to work after a reboot, since it
-calls `LTSM` via `/proc/acpi/call` just like `scripts/test-ltsm-switch.sh`
-does. Building the daemon itself needs a Rust toolchain (`cargo`).
+`acpi_call` also needs to be loaded at boot for the daemon to work after a
+reboot. Arch's `acpi_call-dkms` already sets this up; on other distros, add
+an entry in `/etc/modules-load.d/` if yours does not. The daemon calls
+`LTSM` via `/proc/acpi/call` just like `scripts/test-ltsm-switch.sh` does.
+Building the daemon itself needs a Rust toolchain (`cargo`).
 
 This unit's screen also needs `video=DSI-1:panel_orientation=right_side_up
 fbcon=rotate:1` on the kernel command line for correct orientation outside
@@ -104,6 +105,7 @@ rebooting with this rule: the base sensor can now come up first, and older
 cd daemon
 cargo build --release
 sudo install -Dm755 target/release/minibookd /usr/local/bin/minibookd
+cd ..
 ```
 
 **3. Install and enable the systemd service:**
@@ -353,3 +355,9 @@ but owes its starting point to this prior art:
 
 See [`docs/findings.md`](docs/findings.md)'s Motivation section for how
 these compare.
+
+## License
+
+Copyright (C) 2026 Patrick X. Gray
+
+GPL-2.0-or-later. See [`LICENSE`](LICENSE).

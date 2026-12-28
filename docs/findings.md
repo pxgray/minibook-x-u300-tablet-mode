@@ -529,6 +529,12 @@ arguments and accepted the live ones. On a real unfold with the
 fixed daemon, both calls succeeded with no error logged, and the screen was
 at 60 Hz with a normal transform afterwards.
 
+The reset also hardcoded this unit's user name and uid 1000, so it could
+only work for that user. Since 0.2.0 the user is looked up from `seat0`'s
+active logind session on each reset, the same way `dsi-blank-retry` does
+it. A real unfold with this version is **not yet tested**, nor is any
+machine with a different user name.
+
 ### 9. Suspend/resume reconciliation, confirmed working on real hardware
 
 The daemon's poll loop and watchdog both use a monotonic clock that

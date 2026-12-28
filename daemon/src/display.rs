@@ -1,5 +1,6 @@
 use serde_json::Value;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
 
 // This unit's built-in display. Its mode and scale are read back live
@@ -9,16 +10,14 @@ use std::process::{Command, Stdio};
 const CONNECTOR: &str = "DSI-1";
 
 // The daemon runs as root (see systemd/minibookd.service) but Mutter's
-// DisplayConfig interface lives on the logged-in user's session bus, not
-// root's own -- this unit has a single user account, uid 1000. Pointing
-// --address at that socket is not enough on its own: the session bus
-// authenticates connections by the connecting process's real uid (SO_PEERCRED),
-// and empirically rejects root outright ("Transport endpoint is not
-// connected"), so the busctl call itself must actually run as that user,
-// not just as root talking to that user's socket -- see reset_rotation,
-// which wraps it in `runuser -u`.
-const SESSION_BUS_ADDRESS: &str = "unix:path=/run/user/1000/bus";
-const TARGET_USER: &str = "pxgray";
+// DisplayConfig interface lives on the session bus of whoever is logged in
+// at the built-in seat. Pointing busctl's --address at that user's socket is
+// not enough on its own: the session bus authenticates connections by the
+// connecting process's real uid (SO_PEERCRED), and empirically rejects root
+// outright ("Transport endpoint is not connected"). So busctl must actually
+// run as that user. dsi-blank-retry/src/repair.rs solves the same problem
+// the same way.
+const SEAT: &str = "seat0";
 
 const APPLY_MONITORS_CONFIG_SIGNATURE: &str = "uua(iiduba(ssa{sv}))a{sv}";
 
@@ -65,9 +64,41 @@ fn parse_current_state(json: &str) -> Result<CurrentConfig, String> {
     })
 }
 
-const DISPLAY_CONFIG_CALL: [&str; 6] = [
-    "--address",
-    SESSION_BUS_ADDRESS,
+/// Parses `loginctl show-* --property=X --value` output; None when the
+/// property is empty (e.g. no active session on the seat).
+fn parse_loginctl_value(output: &str) -> Option<&str> {
+    let value = output.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+fn loginctl_value(args: &[&str]) -> io::Result<String> {
+    let output = Command::new("loginctl")
+        .args(args)
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "loginctl {args:?} exited with {}",
+            output.status
+        )));
+    }
+    parse_loginctl_value(&String::from_utf8_lossy(&output.stdout))
+        .map(String::from)
+        .ok_or_else(|| io::Error::other(format!("loginctl {args:?} printed nothing")))
+}
+
+/// uid and gid of the user whose session is active on SEAT. The gid comes
+/// from the owner of that user's runtime dir, which logind creates.
+fn display_owner() -> io::Result<(u32, u32)> {
+    let session = loginctl_value(&["show-seat", SEAT, "--property=ActiveSession", "--value"])?;
+    let uid = loginctl_value(&["show-session", &session, "--property=User", "--value"])?
+        .parse()
+        .map_err(io::Error::other)?;
+    let gid = std::fs::metadata(format!("/run/user/{uid}"))?.gid();
+    Ok((uid, gid))
+}
+
+const DISPLAY_CONFIG_CALL: [&str; 4] = [
     "call",
     "org.gnome.Mutter.DisplayConfig",
     "/org/gnome/Mutter/DisplayConfig",
@@ -98,20 +129,31 @@ fn reset_rotation_args(config: &CurrentConfig) -> Vec<&str> {
     args
 }
 
-/// Runs busctl as the desktop user and returns its stdout. runuser drops
-/// to TARGET_USER's real uid before exec'ing busctl, which is what lets
-/// the session bus authenticate the connection -- running busctl directly
-/// as root and merely pointing --address at the user's socket path was
-/// tried and empirically fails, see SESSION_BUS_ADDRESS's comment.
-fn busctl_as_user(args: &[&str]) -> io::Result<String> {
-    let output = Command::new("runuser")
-        .args(["-u", TARGET_USER, "--", "busctl"])
-        .args(args)
+/// setpriv's arguments for running busctl as `uid`/`gid` on that user's
+/// session bus.
+fn setpriv_args(uid: u32, gid: u32, busctl_args: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        format!("--reuid={uid}"),
+        format!("--regid={gid}"),
+        "--clear-groups".to_string(),
+        "--".to_string(),
+        "busctl".to_string(),
+        format!("--address=unix:path=/run/user/{uid}/bus"),
+        "--json=short".to_string(),
+    ];
+    args.extend(busctl_args.iter().map(|a| a.to_string()));
+    args
+}
+
+/// Runs busctl as the given user and returns its stdout.
+fn busctl_as(uid: u32, gid: u32, args: &[&str]) -> io::Result<String> {
+    let output = Command::new("setpriv")
+        .args(setpriv_args(uid, gid, args))
         .stderr(Stdio::inherit())
         .output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
-            "runuser busctl exited with {}",
+            "busctl as uid {uid} exited with {}",
             output.status
         )));
     }
@@ -127,11 +169,11 @@ fn busctl_as_user(args: &[&str]) -> io::Result<String> {
 /// and is best-effort: a failure here doesn't affect keyboard/touchpad
 /// safety, so callers should log and continue rather than treat it as fatal.
 pub fn reset_rotation() -> io::Result<()> {
-    let mut query = vec!["--json=short"];
-    query.extend(DISPLAY_CONFIG_CALL);
+    let (uid, gid) = display_owner()?;
+    let mut query = DISPLAY_CONFIG_CALL.to_vec();
     query.push("GetCurrentState");
-    let config = parse_current_state(&busctl_as_user(&query)?).map_err(io::Error::other)?;
-    busctl_as_user(&reset_rotation_args(&config)).map(|_| ())
+    let config = parse_current_state(&busctl_as(uid, gid, &query)?).map_err(io::Error::other)?;
+    busctl_as(uid, gid, &reset_rotation_args(&config)).map(|_| ())
 }
 
 #[cfg(test)]
@@ -168,8 +210,6 @@ mod tests {
         assert_eq!(
             reset_rotation_args(&config),
             vec![
-                "--address",
-                "unix:path=/run/user/1000/bus",
                 "call",
                 "org.gnome.Mutter.DisplayConfig",
                 "/org/gnome/Mutter/DisplayConfig",
@@ -191,5 +231,29 @@ mod tests {
                 "0",
             ]
         );
+    }
+
+    #[test]
+    fn setpriv_targets_the_given_users_bus() {
+        assert_eq!(
+            setpriv_args(1001, 985, &["call", "x"]),
+            vec![
+                "--reuid=1001",
+                "--regid=985",
+                "--clear-groups",
+                "--",
+                "busctl",
+                "--address=unix:path=/run/user/1001/bus",
+                "--json=short",
+                "call",
+                "x",
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_loginctl_values() {
+        assert_eq!(parse_loginctl_value("3\n"), Some("3"));
+        assert_eq!(parse_loginctl_value("\n"), None);
     }
 }
