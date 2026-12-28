@@ -11,15 +11,29 @@ on this hardware? -- and it is not itself the tablet-mode daemon.
 Usage:
     vector_angle.py [display_iio_device] [base_iio_device]
 
-Defaults to iio:device0 (display) and iio:device1 (base), matching the
-two-accelerometer setup from add-second-accelerometer.sh.
+By default each sensor is found by the PCI address of its I2C controller on
+the U300 (0000:00:15.1 display, 0000:00:15.3 base), since iio:deviceN numbers
+depend on enumeration order.
 """
 import math
 import sys
 from pathlib import Path
 
 IIO_ROOT = Path("/sys/bus/iio/devices")
+DISPLAY_CONTROLLER = "0000:00:15.1"
+BASE_CONTROLLER = "0000:00:15.3"
 Vector = tuple[int, int, int]
+
+
+def find_on_controller(pci_addr: str) -> str:
+    found = [
+        dev.name
+        for dev in IIO_ROOT.iterdir()
+        if pci_addr in dev.resolve().parts and (dev / "in_accel_x_raw").exists()
+    ]
+    if len(found) != 1:
+        sys.exit(f"expected one accelerometer on {pci_addr}, found {found}")
+    return found[0]
 
 
 def read_vector(device: str) -> Vector:
@@ -39,8 +53,8 @@ def angle_between(v1: Vector, v2: Vector) -> float:
 
 
 def main() -> None:
-    display_dev = sys.argv[1] if len(sys.argv) > 1 else "iio:device0"
-    base_dev = sys.argv[2] if len(sys.argv) > 2 else "iio:device1"
+    display_dev = sys.argv[1] if len(sys.argv) > 1 else find_on_controller(DISPLAY_CONTROLLER)
+    base_dev = sys.argv[2] if len(sys.argv) > 2 else find_on_controller(BASE_CONTROLLER)
 
     display_vec = read_vector(display_dev)
     base_vec = read_vector(base_dev)

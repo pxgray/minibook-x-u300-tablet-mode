@@ -35,9 +35,11 @@ without a corresponding test recorded in
 
 ## How it works
 
-1. **Second accelerometer**: a udev rule triggered off the first
-   accelerometer's appearance instantiates the second via the
-   `new_device` sysfs mechanism on `i2c-3`; no kernel module needed.
+1. **Second accelerometer**: a udev rule instantiates it via the
+   `new_device` sysfs mechanism when its I2C controller (PCI
+   `0000:00:15.3`) appears, and labels it as the base sensor so
+   `iio-sensor-proxy` does not use it for screen rotation; no kernel
+   module needed.
 2. **Keyboard/touchpad disable**: `acpi_call` invoking
    `\_SB.PC00.I2C1.ACMG.LTSM(1/0)`, reusing the vendor's own EC mechanism
    -- no interception/grabbing of real input devices.
@@ -89,8 +91,12 @@ why).
 ```sh
 sudo cp udev/61-minibook-accelerometer.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
-sudo udevadm trigger
+sudo udevadm trigger --action=add --subsystem-match=i2c
 ```
+
+If you are upgrading, install the new daemon (steps 2 and 3) before
+rebooting with this rule: the base sensor can now come up first, and older
+`minibookd` builds assume `iio:device0` is the display.
 
 **2. Build and install the daemon:**
 
@@ -209,8 +215,8 @@ minibookd` for the transition log line.
 | `--dry-run` | Log what would happen; never touches real ACPI/uinput. Recommended before running for real on a new unit or after any calibration change. |
 | `--revert-only` | Call `LTSM(0)` once and exit (what `ExecStopPost` uses) |
 | `--acpi-path <path>` | Override the `LTSM` ACPI method path |
-| `--display-accel <path>` | Override the display accelerometer IIO device path |
-| `--base-accel <path>` | Override the base accelerometer IIO device path |
+| `--display-accel <path>` | Override the display accelerometer IIO device path (default: found by I2C controller) |
+| `--base-accel <path>` | Override the base accelerometer IIO device path (default: found by I2C controller) |
 
 Running the daemon for real disables the keyboard and touchpad while in
 Tablet mode, the same as `test-ltsm-switch.sh` ([`docs/findings.md`](docs/findings.md),

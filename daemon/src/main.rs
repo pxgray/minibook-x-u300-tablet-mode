@@ -68,6 +68,27 @@ fn main() -> ExitCode {
         };
     }
 
+    let sensors =
+        match accel::Sensors::resolve(opts.display_accel.as_deref(), opts.base_accel.as_deref()) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                eprintln!("minibookd: failed to find accelerometers: {e}");
+                // Same fail-safe direction as reconcile(): with no angle to
+                // go on, never leave the keyboard disabled.
+                if !opts.dry_run {
+                    if let Err(e) = acpi::set_tablet_mode(&opts.acpi_path, false) {
+                        eprintln!("minibookd: revert failed: {e}");
+                    }
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+    println!(
+        "minibookd: display accelerometer {}, base accelerometer {}",
+        sensors.display.display(),
+        sensors.base.display()
+    );
+
     let uinput_switch = if opts.dry_run {
         None
     } else {
@@ -98,7 +119,7 @@ fn main() -> ExitCode {
     // Laptop outright: a unit that happens to boot already folded closed
     // should come up in Tablet, not have its keyboard force-enabled while
     // folded shut.
-    let initial_state = reconcile(&opts, None, &uinput_switch);
+    let initial_state = reconcile(&opts, &sensors, None, &uinput_switch);
     let state_machine = Arc::new(Mutex::new(state::StateMachine::from_state(initial_state)));
 
     let watchdog = watchdog::Watchdog::new();
@@ -154,26 +175,27 @@ fn main() -> ExitCode {
         // register across suspend independently of the daemon.
         let mut signals = Signals::new([SIGUSR1]).expect("failed to install SIGUSR1 handler");
         let opts_for_signal = Arc::clone(&opts);
+        let sensors_for_signal = Arc::clone(&sensors);
         let sw = Arc::clone(&uinput_switch);
         let sm = Arc::clone(&state_machine);
         thread::spawn(move || {
             for _ in signals.forever() {
                 eprintln!("minibookd: caught SIGUSR1 (resume), reconciling to current hinge angle");
                 let prev = lock_state(&sm).current();
-                let target = reconcile(&opts_for_signal, Some(prev), &sw);
+                let target = reconcile(&opts_for_signal, &sensors_for_signal, Some(prev), &sw);
                 *lock_state(&sm) = state::StateMachine::from_state(target);
             }
         });
     }
 
-    let mut display_reader = match accel::AccelReader::open(&opts.display_accel) {
+    let mut display_reader = match accel::AccelReader::open(&sensors.display) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("minibookd: failed to open display accelerometer: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let mut base_reader = match accel::AccelReader::open(&opts.base_accel) {
+    let mut base_reader = match accel::AccelReader::open(&sensors.base) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("minibookd: failed to open base accelerometer: {e}");
@@ -419,9 +441,9 @@ fn apply_state(
 /// orientation, defaulting to Laptop on any read failure or a degenerate
 /// angle, the same fail-safe direction the watchdog and `--revert-only`
 /// already use.
-fn classify_current_orientation(opts: &cli::Cli) -> HingeState {
-    let display = accel::read_vector(&opts.display_accel);
-    let base = accel::read_vector(&opts.base_accel);
+fn classify_current_orientation(sensors: &accel::Sensors) -> HingeState {
+    let display = accel::read_vector(&sensors.display);
+    let base = accel::read_vector(&sensors.base);
     match (display, base) {
         (Ok(display), Ok(base)) => match angle::signed_hinge_angle(base, display) {
             Some(angle_deg) => {
@@ -460,10 +482,11 @@ fn classify_current_orientation(opts: &cli::Cli) -> HingeState {
 /// or kill it mid-run over a resume-time hiccup.
 fn reconcile(
     opts: &cli::Cli,
+    sensors: &accel::Sensors,
     prev: Option<HingeState>,
     uinput_switch: &Mutex<Option<uinput::TabletSwitch>>,
 ) -> HingeState {
-    let target = classify_current_orientation(opts);
+    let target = classify_current_orientation(sensors);
     let reset_display = needs_display_reset(prev, target);
 
     if opts.dry_run {
