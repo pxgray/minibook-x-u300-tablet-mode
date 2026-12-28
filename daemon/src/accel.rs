@@ -20,6 +20,64 @@ fn read_component(dir: &Path, filename: &str) -> io::Result<i64> {
     parse_raw_component(&contents).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+const IIO_ROOT: &str = "/sys/bus/iio/devices";
+
+/// PCI addresses of the I2C controllers carrying the lid and base
+/// accelerometers on the U300 (see docs/findings.md, finding 3). Unlike
+/// iio:deviceN and i2c-N, these do not depend on enumeration order.
+const DISPLAY_CONTROLLER: &str = "0000:00:15.1";
+const BASE_CONTROLLER: &str = "0000:00:15.3";
+
+/// The IIO device directories of the two accelerometers.
+pub struct Sensors {
+    pub display: PathBuf,
+    pub base: PathBuf,
+}
+
+impl Sensors {
+    /// Uses the given overrides as they are and finds the rest by
+    /// controller. Swapping the two sensors would give a wrong hinge
+    /// angle, so this fails rather than guessing.
+    pub fn resolve(display: Option<&Path>, base: Option<&Path>) -> io::Result<Self> {
+        let find = |over: Option<&Path>, pci_addr| match over {
+            Some(path) => Ok(path.to_path_buf()),
+            None => find_on_controller(Path::new(IIO_ROOT), pci_addr),
+        };
+        Ok(Sensors {
+            display: find(display, DISPLAY_CONTROLLER)?,
+            base: find(base, BASE_CONTROLLER)?,
+        })
+    }
+}
+
+/// Finds the one accelerometer under `iio_root` whose real device path
+/// goes through the PCI device `pci_addr`.
+fn find_on_controller(iio_root: &Path, pci_addr: &str) -> io::Result<PathBuf> {
+    let mut found = None;
+    for entry in std::fs::read_dir(iio_root)? {
+        // A device can vanish between the listing and here; skip it.
+        let Ok(dir) = entry?.path().canonicalize() else {
+            continue;
+        };
+        let on_controller = dir.components().any(|c| c.as_os_str() == pci_addr);
+        if !on_controller || !dir.join("in_accel_x_raw").exists() {
+            continue;
+        }
+        if found.replace(dir).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("more than one accelerometer on I2C controller {pci_addr}"),
+            ));
+        }
+    }
+    found.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no accelerometer on I2C controller {pci_addr}"),
+        )
+    })
+}
+
 /// Keeps the three per-axis raw-value sysfs files for one accelerometer
 /// open for the process's lifetime instead of opening, reading, and
 /// closing them on every poll tick. A scalar sysfs attribute regenerates
@@ -203,5 +261,81 @@ mod tests {
         // propagate an error rather than panicking or looping.
         assert!(reader.read().is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    const LID: &str = "0000:00:15.1";
+    const BASE: &str = "0000:00:15.3";
+
+    /// Builds a fake sysfs: real device directories nested under their PCI
+    /// controller, plus an iio "bus" directory of symlinks to them, the
+    /// same shape as /sys/bus/iio/devices. `devices` is (iio name, PCI
+    /// address, whether it is an accelerometer).
+    fn fake_iio_bus(test: &str, devices: &[(&str, &str, bool)]) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("minibookd-find-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bus = root.join("bus");
+        std::fs::create_dir_all(&bus).unwrap();
+        for (name, pci, is_accel) in devices {
+            let dev = root.join("devices").join(pci).join("i2c-9").join(name);
+            std::fs::create_dir_all(&dev).unwrap();
+            if *is_accel {
+                std::fs::write(dev.join("in_accel_x_raw"), "0").unwrap();
+            }
+            std::os::unix::fs::symlink(&dev, bus.join(name)).unwrap();
+        }
+        bus
+    }
+
+    fn found_name(bus: &Path, pci: &str) -> String {
+        let path = find_on_controller(bus, pci).unwrap();
+        path.file_name().unwrap().to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn finds_sensors_when_the_lid_enumerates_first() {
+        let bus = fake_iio_bus(
+            "lid-first",
+            &[("iio:device0", LID, true), ("iio:device1", BASE, true)],
+        );
+        assert_eq!(found_name(&bus, LID), "iio:device0");
+        assert_eq!(found_name(&bus, BASE), "iio:device1");
+    }
+
+    #[test]
+    fn finds_sensors_when_the_base_enumerates_first() {
+        let bus = fake_iio_bus(
+            "base-first",
+            &[("iio:device0", BASE, true), ("iio:device1", LID, true)],
+        );
+        assert_eq!(found_name(&bus, LID), "iio:device1");
+        assert_eq!(found_name(&bus, BASE), "iio:device0");
+    }
+
+    #[test]
+    fn ignores_non_accelerometers_on_the_same_controller() {
+        let bus = fake_iio_bus(
+            "other-sensor",
+            &[("iio:device0", LID, false), ("iio:device1", LID, true)],
+        );
+        assert_eq!(found_name(&bus, LID), "iio:device1");
+    }
+
+    #[test]
+    fn missing_sensor_is_an_error_naming_the_controller() {
+        let bus = fake_iio_bus("missing", &[("iio:device0", LID, true)]);
+        let err = find_on_controller(&bus, BASE).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains(BASE));
+    }
+
+    #[test]
+    fn two_accelerometers_on_one_controller_is_an_error() {
+        let bus = fake_iio_bus(
+            "ambiguous",
+            &[("iio:device0", LID, true), ("iio:device1", LID, true)],
+        );
+        let err = find_on_controller(&bus, LID).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

@@ -4,20 +4,19 @@ pub struct Cli {
     pub dry_run: bool,
     pub revert_only: bool,
     pub acpi_path: String,
-    pub display_accel: PathBuf,
-    pub base_accel: PathBuf,
+    /// None means find it by I2C controller (see accel::Sensors).
+    pub display_accel: Option<PathBuf>,
+    pub base_accel: Option<PathBuf>,
 }
 
 const DEFAULT_ACPI_PATH: &str = "\\_SB.PC00.I2C1.ACMG.LTSM";
-const DEFAULT_DISPLAY_ACCEL: &str = "/sys/bus/iio/devices/iio:device0";
-const DEFAULT_BASE_ACCEL: &str = "/sys/bus/iio/devices/iio:device1";
 
 pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut dry_run = false;
     let mut revert_only = false;
     let mut acpi_path = DEFAULT_ACPI_PATH.to_string();
-    let mut display_accel = PathBuf::from(DEFAULT_DISPLAY_ACCEL);
-    let mut base_accel = PathBuf::from(DEFAULT_BASE_ACCEL);
+    let mut display_accel = None;
+    let mut base_accel = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -30,12 +29,15 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
             "--display-accel" => {
                 i += 1;
-                display_accel =
-                    PathBuf::from(args.get(i).ok_or("--display-accel requires a value")?);
+                display_accel = Some(PathBuf::from(
+                    args.get(i).ok_or("--display-accel requires a value")?,
+                ));
             }
             "--base-accel" => {
                 i += 1;
-                base_accel = PathBuf::from(args.get(i).ok_or("--base-accel requires a value")?);
+                base_accel = Some(PathBuf::from(
+                    args.get(i).ok_or("--base-accel requires a value")?,
+                ));
             }
             other => return Err(format!("unknown flag: {other}")),
         }
@@ -69,8 +71,8 @@ mod tests {
         assert!(!cli.dry_run);
         assert!(!cli.revert_only);
         assert_eq!(cli.acpi_path, DEFAULT_ACPI_PATH);
-        assert_eq!(cli.display_accel, PathBuf::from(DEFAULT_DISPLAY_ACCEL));
-        assert_eq!(cli.base_accel, PathBuf::from(DEFAULT_BASE_ACCEL));
+        assert_eq!(cli.display_accel, None);
+        assert_eq!(cli.base_accel, None);
     }
 
     #[test]
@@ -89,6 +91,13 @@ mod tests {
     fn acpi_path_override() {
         let cli = parse(&args(&["--acpi-path", "\\_SB.CUSTOM.LTSM"])).unwrap();
         assert_eq!(cli.acpi_path, "\\_SB.CUSTOM.LTSM");
+    }
+
+    #[test]
+    fn accelerometer_path_overrides() {
+        let cli = parse(&args(&["--display-accel", "/a", "--base-accel", "/b"])).unwrap();
+        assert_eq!(cli.display_accel, Some(PathBuf::from("/a")));
+        assert_eq!(cli.base_accel, Some(PathBuf::from("/b")));
     }
 
     #[test]

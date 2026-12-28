@@ -216,22 +216,30 @@ new_device: Instantiated device mxc4005 at 0x15`).
 
 To make this survive reboot,
 [`udev/61-minibook-accelerometer.rules`](../udev/61-minibook-accelerometer.rules)
-triggers the same instantiation automatically off the display
-accelerometer's `iio:device0` appearing (**confirmed working**: `iio:device1`
-comes up on its own after a reboot, with no manual step), adapted from
-[rhalkyard's `60-sensor-chuwi.rules`](https://github.com/rhalkyard/minibook-dual-accelerometer/blob/main/hack-driver/60-sensor-chuwi.rules)
-but pointed at `i2c-3` instead of `i2c-0`, and deliberately without setting
-`ACCEL_MOUNT_MATRIX` (not yet determined on this board) or handing off to a
-daemon service (that's `minibookd`, added later). Install it with:
+does the same instantiation automatically. The first version, adapted from
+[rhalkyard's `60-sensor-chuwi.rules`](https://github.com/rhalkyard/minibook-dual-accelerometer/blob/main/hack-driver/60-sensor-chuwi.rules),
+triggered off the display accelerometer's `iio:device0` appearing and wrote
+to `i2c-3` (**confirmed working**: `iio:device1` came up on its own after a
+reboot).
 
-```sh
-sudo cp udev/61-minibook-accelerometer.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules
-sudo udevadm trigger
-```
+**Revised 2026-12-28**: that version relied on kernel-assigned bus and
+device numbers, and left the base sensor unlabelled, so `iio-sensor-proxy`
+was offered it as a second screen-rotation candidate (no misbehavior from
+this was observed). The rule now matches the base controller by PCI address
+(`0000:00:15.3`) and sets `ACCEL_LOCATION=base`, both adapted from the
+[ArchWiki page for this model](https://wiki.archlinux.org/title/Chuwi_MiniBook_X_U300#Tablet_mode).
+Since the base sensor no longer waits for the display one, it could become
+`iio:device0`. `minibookd` and `vector_angle.py` therefore find each sensor
+by its controller's PCI address instead of its number.
 
-then reboot and confirm `iio:device1` appears without running
-`add-second-accelerometer.sh` manually.
+Checked on this unit (kernel `7.4.0-6-cachyos`): `minibookd --dry-run`
+resolved `15.1` to the display sensor and `15.3` to the base sensor, and
+`udevadm test` showed the rule instantiating only on `15.3` and labelling
+only the base sensor. Bring-up at boot with the revised rule is **not yet
+tested**. The base-first order is covered only by unit tests.
+
+It deliberately does not set `ACCEL_MOUNT_MATRIX` (not yet determined on
+this board). See the README for installation.
 
 ### 4. Hinge-angle algorithm: validated against real hardware, zero calibration
 
