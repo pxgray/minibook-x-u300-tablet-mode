@@ -525,8 +525,9 @@ at 60 Hz from a modified VBT, unfolding logged `Invalid mode
 landscape on its own that time). `minibookd` now reads the current mode and
 scale from `GetCurrentState` first. Checked on this unit with
 `ApplyMonitorsConfig`'s verify-only method: Mutter rejected the old
-arguments and accepted the live ones. A real unfold with the fixed daemon
-is **not yet tested**.
+arguments and accepted the live ones. On a real unfold with the
+fixed daemon, both calls succeeded with no error logged, and the screen was
+at 60 Hz with a normal transform afterwards.
 
 ### 9. Suspend/resume reconciliation, confirmed working on real hardware
 
