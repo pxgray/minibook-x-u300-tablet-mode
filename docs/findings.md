@@ -235,8 +235,12 @@ by its controller's PCI address instead of its number.
 Checked on this unit (kernel `7.4.0-6-cachyos`): `minibookd --dry-run`
 resolved `15.1` to the display sensor and `15.3` to the base sensor, and
 `udevadm test` showed the rule instantiating only on `15.3` and labelling
-only the base sensor. Bring-up at boot with the revised rule is **not yet
-tested**. The base-first order is covered only by unit tests.
+only the base sensor. On the first cold boot with the revised rule, the
+base sensor did come up first (`iio:device0`, `ACCEL_LOCATION=base`), the
+reverse of the old order. `minibookd` still assigned both correctly,
+`iio-sensor-proxy` used the display sensor, and the repo owner confirmed
+that a fold into tablet mode and back worked. The old daemon would have
+swapped the two sensors on that boot.
 
 It deliberately does not set `ACCEL_MOUNT_MATRIX` (not yet determined on
 this board). See the README for installation.
@@ -513,6 +517,16 @@ connector, mode, and scale (consistent with this repo's single-unit
 convention, see `CLAUDE.md`) rather than reading them back live each time.
 If the display scale is changed in GNOME Settings, the next
 Tablet-to-Laptop transition will silently reset it back to `1.25`.
+
+**Follow-up (2026-12-28): the reset stopped working at 60 Hz.** The call
+hardcoded mode `1920x1200@50.000` and scale 1.25. With the panel running
+at 60 Hz from a modified VBT, unfolding logged `Invalid mode
+'1920x1200@50.000' specified` and the reset failed (the screen returned to
+landscape on its own that time). `minibookd` now reads the current mode and
+scale from `GetCurrentState` first. Checked on this unit with
+`ApplyMonitorsConfig`'s verify-only method: Mutter rejected the old
+arguments and accepted the live ones. A real unfold with the fixed daemon
+is **not yet tested**.
 
 ### 9. Suspend/resume reconciliation, confirmed working on real hardware
 
