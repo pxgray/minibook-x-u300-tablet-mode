@@ -866,3 +866,114 @@ errors. So the greeter's Mutter accepted the toggle through `setpriv`.
 The user saw the corruption on screen until GDM started, and then it
 cleared. One boot is a small sample. The corruption stays visible from
 the failed reprobe until the greeter is up, about 10 s on this boot.
+
+### 13. Fast battery drain: firmware locks the package C-state limit at pc6
+
+**Symptom**: battery life on real hardware felt short. upower's history
+for 2026-10-10 shows the 28.88 Wh battery (still at 100% of design
+capacity) dropping 76% to 56% in 39 minutes of use (about 9 W), and 46% to
+6% over about three hours of lighter use (about 4 W, with instantaneous
+readings of 2.3 to 4.5 W). Suspend is ACPI S3 (`mem_sleep` is `deep`) and
+cost about 5% over 3.8 hours (about 0.4 W), so suspend is not the
+problem.
+
+**What is not the cause, checked first**: the power tuning on this unit
+is in effect and survives suspend/resume. A local, boot-time
+`powertop --auto-tune` oneshot (`/etc/systemd/system/powertop.service`,
+installed on this unit and not tracked in this repo) ran cleanly. After
+three resumes, every PCI and USB device still had runtime PM set to
+`auto`, audio codec power-save was on, and no I2C or platform device was
+pinned `on`. `pcie_aspm.policy=powersupersave` is on the running kernel
+command line and is the active policy, and the NVMe link (the only
+external PCIe device) has every ASPM substate enabled, including L1.2.
+power-profiles-daemon was on `balanced`, `intel_pstate` on `powersave`
+with `balance_power`. `minibookd` used 21 s of CPU over 23 hours.
+
+**What turbostat showed** (`sudo turbostat --quiet --Summary`, 5 s
+intervals, machine idle on battery): cores idle (`Busy%` about 4%,
+`CPU%c7` about 80%), but the package never went below pc6. `Pkg%pc2`
+was about 30%, `Pkg%pc3` about 10%, `Pkg%pc6` 13 to 19%, and `Pkg%pc8`,
+`Pk%pc10` (this turbostat version's spelling; `Pkg%pc10` is rejected),
+`CPU%LPI` and `SYS%LPI` were all `0.00`. `PkgWatt` was about 2.4 W. The
+PMC's own counters agree: `/sys/kernel/debug/pmc_core/package_cstate_show`
+reported zero residency in Package C7, C8, C9 and C10 since boot, and
+`slp_s0_residency_usec` was 0.
+
+The cores do ask for deep idle. `intel_idle` drives this CPU (model 186)
+from the ACPI `_CST` table: `C1_ACPI` (MWAIT `0x0`), `C2_ACPI` (`0x21`) and
+`C3_ACPI` (`0x60`, a core C10 request, 1048 us exit latency). Each CPU
+spent most of its idle time in `C3_ACPI` (11,000 to 16,000 s of about
+16,800 s awake), no process held `/dev/cpu_dma_latency`, and
+`pm_qos_resume_latency_us` was 0.
+
+**Ruled out by direct test** (each 4 x 5 s turbostat run; none produced
+any pc8 or pc10 residency):
+
+- Display off (Mutter `PowerSaveMode` 3, see finding 12): `PkgWatt` fell
+  to 1.7 to 2.1 W, `Pkg%pc8` and `Pk%pc10` stayed 0.
+- `minibookd` stopped: I2C controller 3 runtime-suspended, controller 1
+  stayed active because `iio-sensor-proxy` also polls the display
+  accelerometer (it logs that the device has no trigger, so it falls
+  back to polling, and GNOME keeps it claimed for auto-rotate). Still 0.
+- The PMC's `ltr_show` listed three latency (LTR) requirements: XHCI
+  409.6 us, CNVi Wi-Fi 646.1 us, and `SOUTHPORT_C` (the NVMe's root port)
+  30.72 us. Ignoring `SOUTHPORT_C` alone via `pmc_core/ltr_ignore`, then
+  all three together with the display off, still gave 0. Every ignore
+  was reverted with `ltr_restore` in the same command.
+
+**Cause**: the turbostat startup header (without `--quiet`) reports
+
+```
+cpu0: MSR_PKG_CST_CONFIG_CONTROL: 0x74008003 (UNdemote-C1, demote-C1, locked, pkg-cstate-limit=3 (pc6))
+```
+
+MSR `0xE2` caps the package at pc6 and has its lock bit set, so Linux
+cannot raise the limit; it stays until the next reset. The same header
+reports `MSR_PKGC3_IRTL` through `MSR_PKGC10_IRTL` as `0x00000000
+(NOTvalid, 0 ns)`. This cap is why none of the runtime tests above
+changed anything, and it leaves an idle package floor of about 2.4 W,
+a large load for a 28.88 Wh battery.
+
+**Where the limit comes from**: the BIOS setup menu on this unit
+(firmware `ZW.RP11D.26060101.009`, dated 07/03/2026, AMI) offers only an
+on/off switch for CPU C-states, no limit option (observed by the repo
+owner). The option exists but is hidden. The BIOS region was read with
+`flashrom -p internal --ifd -i bios -r` (read only), unpacked with
+`UEFIExtract` (UEFITool A74), and the `Setup` module's forms decoded
+with `IFRExtractor-RS` 1.6.1:
+
+```
+OneOf Prompt: "Package C State Limit", ... VarStoreId: 0x1, VarOffset: 0x4B, ... Size: 8
+    Default DefaultId: 0x0 Value: 3
+    Options: C0/C1 = 0, C2 = 1, C3 = 2, C6 = 3, C7 = 4, C7S = 5, C8 = 6,
+             C9 = 7, C10 = 8, Cpu Default = 254, Auto = 255
+VarStore Guid: B08F97FF-E6E8-4193-A997-5E9E9B0ADB32, VarStoreId: 0x1, Size: 0x3C1, Name: "CpuSetup"
+```
+
+The firmware's own default for the hidden option is `3` (C6), which
+matches the MSR. So the cap is the shipped configuration, not a
+corrupted or stray setting. The `CpuSetup` variable is not visible in
+`efivarfs` at runtime (only `CpuSetupVolatileData` is), so its current
+NVRAM value was not read directly; the MSR is the evidence of what is in
+effect.
+
+**Not done, deliberately**: nothing was written to NVRAM or flash.
+Changing that byte (for example with `setup_var.efi` from a UEFI shell)
+is untested on this unit. A wrong write could leave it unbootable, and
+recovery could need an external SPI programmer. It is also unknown
+whether Chuwi capped the package at pc6 to avoid an instability at
+deeper states. A search for prior art (2026-10-11) found no published
+package C-state data or limit change for any MiniBook X variant. The
+only documented Chuwi BIOS unlock is an AMITSE patch and reflash for the
+original 2019 MiniBook (m3-8100Y), which exposed hidden tabs with no
+mention of C-states. Editing `CpuSetup` with `setup_var` is documented on
+other vendors' hardware (including the Hackintosh community clearing the
+MSR `0xE2` lock bit), with offsets that differ between boards. None of
+that has been tried here.
+
+**Side observation, not the cause**: both LPSS I2C controllers carrying
+the accelerometers have `autosuspend_delay_ms` 1000, and
+`minibookd`'s slowest poll interval is 400 ms, so they were runtime-active
+about 99.9% of the time since boot. With the package capped at pc6 this
+made no measurable difference in the test above; it may matter if the
+cap is ever lifted.

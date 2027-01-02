@@ -286,6 +286,13 @@ baseline it was tested against, are in [`docs/findings.md`](docs/findings.md).
     not a natural idle-blank. It now also repairs a failed boot-time
     reprobe at startup, through GDM's greeter session (confirmed on one
     boot so far).
+13. Fast battery drain is mostly a firmware limit: the BIOS locks the
+    package C-state limit at pc6 (`MSR_PKG_CST_CONFIG_CONTROL` =
+    `0x74008003`), so the package never reaches pc8/pc10 and idles at
+    about 2.4 W. Runtime PM, ASPM, display-off and device-latency tests
+    all left pc8/pc10 at 0%. The limit is a hidden setup option
+    (`CpuSetup` offset `0x4B`, firmware default C6), read from a
+    read-only BIOS dump; it has deliberately not been changed.
 
 ## Contributing
 
