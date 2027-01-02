@@ -6,8 +6,7 @@ a wake source. The vendor DSDT never wires the ACPI Lid device to any wake
 resource on its own; see
 [`docs/findings.md`](../../docs/findings.md), finding 10, for the full
 root-cause evidence and the real-hardware validation this is based on
-(including an open caveat: only one 18-minute closed-lid soak test has
-been run so far, not a long-duration one).
+(including what is still untested).
 
 Modeled directly on
 [linux-surface/surface-gpe](https://github.com/linux-surface/surface-gpe),
@@ -71,8 +70,8 @@ echo minibook_lid_wake | sudo tee /etc/modules-load.d/minibook-lid-wake.conf
 
 ## Status
 
-Validated once on real hardware: lid-open resumes the system, and an
-18-minute closed-lid soak test showed no spurious wakes. Not yet validated
-over a long/overnight soak or against an AC-plug-while-asleep event on the
-shared GPE -- see finding 10's caveat before trusting this unattended for
-long periods.
+Lid-open resumes the system on real hardware. Of 25 resumes in the journal
+between 2026-12-11 and 2027-01-02, 22 came with the lid opening, after
+sleeps of up to 60 hours. The cause of the other 3 is unknown. Plugging in
+the charger while asleep has not been tested on the shared GPE; see finding
+10.

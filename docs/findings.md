@@ -42,7 +42,9 @@ below).
 ## Hardware/software baseline
 
 - CPU: Intel Core i3-U300
-- Tested kernel: CachyOS custom kernel (`linux-cachyos`), version `7.2.4-3-cachyos`
+- Tested kernel: CachyOS custom kernel (`linux-cachyos`). The early findings
+  used `7.2.4-3-cachyos`; the daemon, lid wake and the 60 Hz panel mode were
+  last checked on `7.4.0-6-cachyos` (2027-01-02)
 - `chassis_type` (`/sys/class/dmi/id/chassis_type`) reads **`31`** (Convertible)
   out of the box, which is better than the `10` (Notebook) reported by older-unit
   owners in the Chuwi forums, suggesting this DMI table is more correct on
@@ -615,7 +617,19 @@ and overnight soak tests, and a dedicated "plug in the charger while
 asleep" test, are still open despite the module now loading at every boot
 (see `kernel/minibook-lid-wake/README.md`).
 
-### 11. Intermittent DSI panel-init failure at boot; fixed by forcing one `i915` driver reprobe
+**Follow-up (2027-01-02): long sleeps.** The journal from 2026-12-11 on holds
+25 resumes, covering about 456 hours asleep. 22 of them came within 3
+seconds of a `Lid opened` line, after sleeps of up to 60.6 hours. The other
+three (2026-12-21 07:56, 2026-12-22 17:27 and 2027-01-01 15:06) did not; a
+key press, the charger or a spurious wake could each explain them, and none
+was identified. A dedicated charger-while-asleep test is still open.
+
+### 11. Intermittent DSI panel-init failure at boot; first worked around by forcing one `i915` driver reprobe
+
+**Superseded by finding 14.** The module described here is retired, and its
+source is kept at [the v0.2.0 tag](https://github.com/pxgray/minibook-x-u300-tablet-mode/tree/v0.2.0/kernel/minibook-dsi-reinit).
+The cause this entry calls unknown has since been reported by others; see
+finding 14.
 
 **Symptom**: this unit's screen intermittently boots into a visibly
 corrupted state (garbled/split panel output). A shallow sleep/wake cycle
@@ -640,7 +654,7 @@ re-bind, `mei_hdcp`/`mei_pxp`/`snd_hda_intel` all rebinding to `i915`,
 ~20s after the failure), consistent with the GPU getting reset and
 reinitialized correctly the second time.
 
-**Fix**: [`kernel/minibook-dsi-reinit/`](../kernel/minibook-dsi-reinit/),
+**Workaround**: [`minibook-dsi-reinit`](https://github.com/pxgray/minibook-x-u300-tablet-mode/tree/v0.2.0/kernel/minibook-dsi-reinit),
 an out-of-tree module that registers a PCI bus notifier for `i915`'s bind
 event (`8086:a7a9` at `0000:00:02.0`), plus an already-bound-at-init
 fallback check for the case where `i915` wins the load-order race before
@@ -742,7 +756,10 @@ A failed reprobe is now handled by `dsi-blank-retry` (finding 12), which
 checks the kernel log backlog at startup. Confirmed on one boot so far;
 see the end of finding 12.
 
-### 12. The same DSI failure also occurs at runtime, after GNOME's idle screen-blank; fixed with a userspace retry daemon
+### 12. The same DSI failure also occurs at runtime, after GNOME's idle screen-blank; repaired with a userspace retry daemon
+
+**Superseded by finding 14**, which prevents the failure. The daemon remains
+as a fallback for running at 50 Hz.
 
 **Symptom**: the same garbled/split panel corruption as finding 11, but
 appearing well after boot, when the screen comes back from GNOME's idle
@@ -866,3 +883,168 @@ errors. So the greeter's Mutter accepted the toggle through `setpriv`.
 The user saw the corruption on screen until GDM started, and then it
 cleared. One boot is a small sample. The corruption stays visible from
 the failed reprobe until the greeter is up, about 10 s on this boot.
+
+**Follow-up (2026-12-28): everyday use.** One 50 Hz boot in December ran the
+daemon with repairs on. Its journal holds 34 `DSI link not ready` lines and
+23 repairs: 16 cleared on the first attempt, 3 on the second, 4 on the
+third, none given up. So the retry path does run on hardware. On the next
+boot the daemon started before the greeter's session bus existed
+(`Failed to connect to system scope bus`), which wasted its first attempt;
+it cleared on the fourth of five. That race is not fixed.
+
+### 13. Fast battery drain: firmware locks the package C-state limit at pc6
+
+**Symptom**: battery life on real hardware felt short. upower's history
+for 2026-10-10 shows the 28.88 Wh battery (still at 100% of design
+capacity) dropping 76% to 56% in 39 minutes of use (about 9 W), and 46% to
+6% over about three hours of lighter use (about 4 W, with instantaneous
+readings of 2.3 to 4.5 W). Suspend is ACPI S3 (`mem_sleep` is `deep`) and
+cost about 5% over 3.8 hours (about 0.4 W), so suspend is not the
+problem.
+
+**What is not the cause, checked first**: the power tuning on this unit
+is in effect and survives suspend/resume. A local, boot-time
+`powertop --auto-tune` oneshot (`/etc/systemd/system/powertop.service`,
+installed on this unit and not tracked in this repo) ran cleanly. After
+three resumes, every PCI and USB device still had runtime PM set to
+`auto`, audio codec power-save was on, and no I2C or platform device was
+pinned `on`. `pcie_aspm.policy=powersupersave` is on the running kernel
+command line and is the active policy, and the NVMe link (the only
+external PCIe device) has every ASPM substate enabled, including L1.2.
+power-profiles-daemon was on `balanced`, `intel_pstate` on `powersave`
+with `balance_power`. `minibookd` used 21 s of CPU over 23 hours.
+
+**What turbostat showed** (`sudo turbostat --quiet --Summary`, 5 s
+intervals, machine idle on battery): cores idle (`Busy%` about 4%,
+`CPU%c7` about 80%), but the package never went below pc6. `Pkg%pc2`
+was about 30%, `Pkg%pc3` about 10%, `Pkg%pc6` 13 to 19%, and `Pkg%pc8`,
+`Pk%pc10` (this turbostat version's spelling; `Pkg%pc10` is rejected),
+`CPU%LPI` and `SYS%LPI` were all `0.00`. `PkgWatt` was about 2.4 W. The
+PMC's own counters agree: `/sys/kernel/debug/pmc_core/package_cstate_show`
+reported zero residency in Package C7, C8, C9 and C10 since boot, and
+`slp_s0_residency_usec` was 0.
+
+The cores do ask for deep idle. `intel_idle` drives this CPU (model 186)
+from the ACPI `_CST` table: `C1_ACPI` (MWAIT `0x0`), `C2_ACPI` (`0x21`) and
+`C3_ACPI` (`0x60`, a core C10 request, 1048 us exit latency). Each CPU
+spent most of its idle time in `C3_ACPI` (11,000 to 16,000 s of about
+16,800 s awake), no process held `/dev/cpu_dma_latency`, and
+`pm_qos_resume_latency_us` was 0.
+
+**Ruled out by direct test** (each 4 x 5 s turbostat run; none produced
+any pc8 or pc10 residency):
+
+- Display off (Mutter `PowerSaveMode` 3, see finding 12): `PkgWatt` fell
+  to 1.7 to 2.1 W, `Pkg%pc8` and `Pk%pc10` stayed 0.
+- `minibookd` stopped: I2C controller 3 runtime-suspended, controller 1
+  stayed active because `iio-sensor-proxy` also polls the display
+  accelerometer (it logs that the device has no trigger, so it falls
+  back to polling, and GNOME keeps it claimed for auto-rotate). Still 0.
+- The PMC's `ltr_show` listed three latency (LTR) requirements: XHCI
+  409.6 us, CNVi Wi-Fi 646.1 us, and `SOUTHPORT_C` (the NVMe's root port)
+  30.72 us. Ignoring `SOUTHPORT_C` alone via `pmc_core/ltr_ignore`, then
+  all three together with the display off, still gave 0. Every ignore
+  was reverted with `ltr_restore` in the same command.
+
+**Cause**: the turbostat startup header (without `--quiet`) reports
+
+```
+cpu0: MSR_PKG_CST_CONFIG_CONTROL: 0x74008003 (UNdemote-C1, demote-C1, locked, pkg-cstate-limit=3 (pc6))
+```
+
+MSR `0xE2` caps the package at pc6 and has its lock bit set, so Linux
+cannot raise the limit; it stays until the next reset. The same header
+reports `MSR_PKGC3_IRTL` through `MSR_PKGC10_IRTL` as `0x00000000
+(NOTvalid, 0 ns)`. This cap is why none of the runtime tests above
+changed anything, and it leaves an idle package floor of about 2.4 W,
+a large load for a 28.88 Wh battery.
+
+**Where the limit comes from**: the BIOS setup menu on this unit
+(firmware `ZW.RP11D.26060101.009`, dated 07/03/2026, AMI) offers only an
+on/off switch for CPU C-states, no limit option (observed by the repo
+owner). The option exists but is hidden. The BIOS region was read with
+`flashrom -p internal --ifd -i bios -r` (read only), unpacked with
+`UEFIExtract` (UEFITool A74), and the `Setup` module's forms decoded
+with `IFRExtractor-RS` 1.6.1:
+
+```
+OneOf Prompt: "Package C State Limit", ... VarStoreId: 0x1, VarOffset: 0x4B, ... Size: 8
+    Default DefaultId: 0x0 Value: 3
+    Options: C0/C1 = 0, C2 = 1, C3 = 2, C6 = 3, C7 = 4, C7S = 5, C8 = 6,
+             C9 = 7, C10 = 8, Cpu Default = 254, Auto = 255
+VarStore Guid: B08F97FF-E6E8-4193-A997-5E9E9B0ADB32, VarStoreId: 0x1, Size: 0x3C1, Name: "CpuSetup"
+```
+
+The firmware's own default for the hidden option is `3` (C6), which
+matches the MSR. So the cap is the shipped configuration, not a
+corrupted or stray setting. The `CpuSetup` variable is not visible in
+`efivarfs` at runtime (only `CpuSetupVolatileData` is), so its current
+NVRAM value was not read directly; the MSR is the evidence of what is in
+effect.
+
+**Not done, deliberately**: nothing was written to NVRAM or flash.
+Changing that byte (for example with `setup_var.efi` from a UEFI shell)
+is untested on this unit. A wrong write could leave it unbootable, and
+recovery could need an external SPI programmer. It is also unknown
+whether Chuwi capped the package at pc6 to avoid an instability at
+deeper states. A search for prior art (2026-10-11) found no published
+package C-state data or limit change for any MiniBook X variant. The
+only documented Chuwi BIOS unlock is an AMITSE patch and reflash for the
+original 2019 MiniBook (m3-8100Y), which exposed hidden tabs with no
+mention of C-states. Editing `CpuSetup` with `setup_var` is documented on
+other vendors' hardware (including the Hackintosh community clearing the
+MSR `0xE2` lock bit), with offsets that differ between boards. None of
+that has been tried here.
+
+**Side observation, not the cause**: both LPSS I2C controllers carrying
+the accelerometers have `autosuspend_delay_ms` 1000, and
+`minibookd`'s slowest poll interval is 400 ms, so they were runtime-active
+about 99.9% of the time since boot. With the package capped at pc6 this
+made no measurable difference in the test above; it may matter if the
+cap is ever lifted.
+
+### 14. Running the panel at 60 Hz prevents the DSI failures
+
+**Source**: the cause and the method are not this project's work. They come
+from the
+[ArchWiki page for this model](https://wiki.archlinux.org/title/Chuwi_MiniBook_X_U300#Screen_corruption),
+[minibookx-ctl](https://github.com/ishad0w/minibookx-ctl) and
+[i915 issue 17407](https://gitlab.freedesktop.org/drm/i915/kernel/-/issues/17407),
+opened for the same model and BIOS version.
+
+**Reported cause**: at the firmware's 50 Hz the DSI link takes about 2.7 ms
+to become ready, but `i915` waits 2.5 ms; at 60 Hz it takes about 2.25 ms.
+Confirmed here: the 2500 us limit is in `icl_dsi.c` in both 7.4 and mainline
+as of 2027-01-02, and this panel ran at 50 Hz. **Not measured here**: the
+2.7 and 2.25 ms figures.
+
+**Fix**: `i915.vbt_firmware=` loads a modified copy of the firmware's Video
+BIOS Table. This unit's table (SHA-256 `0d6ab7c6...98d7cd`) is the one
+`build_vbt.py` was written for. Comparing input and output showed three
+changed bytes: two in the pixel clock (138267 to 165920 kHz) and the
+checksum. Nothing is written to firmware.
+
+**Validated on this unit** (kernel `7.4.0-6-cachyos`, GNOME 51.2, BIOS
+`ZW.RP11D.26060101.009`, Secure Boot enabled, kernel lockdown off), with
+`minibook-dsi-reinit` blacklisted and `dsi-blank-retry` only logging, so that
+neither could hide a failure:
+
+| | 50 Hz | 60 Hz |
+|---|---|---|
+| Finding 12's 30-cycle `PowerSaveMode` loop | 10 and 11 errors (two runs, older kernel) | 0 errors, panel confirmed off in all 30 cycles |
+| Ordinary use | 34 errors in one boot's journal; 4 on the next boot | 0 errors over 4 boots and 7 sleep/wake cycles |
+
+The 60 Hz period ran from 2026-12-28 to 2027-01-02. The machine was asleep
+for most of it, about 90 of 96 hours. Outside the loop it logged more than
+100 of the `KMS thread` lines that accompany a display restart (finding 12).
+The user saw no stripes, flicker or other corruption in the loop or since.
+
+`plymouthd` crashed about 2.4 s after the module's reprobe on the last 50 Hz
+boot (an assertion while closing its DRM renderer) and has not crashed in
+the 4 boots since. One crash does not prove the reprobe caused it.
+
+**Caveats**: the panel's rated maximum refresh rate is unknown, and the
+sources above report corruption at 70 Hz. The effect on battery life was not
+measured. The table belongs to one firmware version, so the parameter must
+come out before a BIOS update. If `i915` gains a longer wait, this should no
+longer be needed.

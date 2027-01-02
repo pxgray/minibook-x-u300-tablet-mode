@@ -3,10 +3,11 @@
 Userspace daemon that watches for the MiniBook X U300's runtime DSI panel
 corruption (`[drm] *ERROR* DSI link not ready`, appearing when GNOME's
 idle screen-blank comes back, or left over from boot) and automatically retries GNOME's own
-`PowerSaveMode` toggle until it clears. This is the runtime counterpart to
-[`kernel/minibook-dsi-reinit/`](../kernel/minibook-dsi-reinit/), which
-fixes the same failure at boot: that module's trigger is a one-shot guard
-on `i915`'s single bind event, so it cannot fire again later. See
+`PowerSaveMode` toggle until it clears.
+
+**Running the panel at 60 Hz prevents this failure** and is the recommended
+fix; see the main [README](../README.md), step 6. This daemon is a fallback
+for staying at 50 Hz. See
 [`docs/findings.md`](../docs/findings.md), finding 12, for the evidence
 this rests on.
 
@@ -29,25 +30,26 @@ which is why it switches by numeric uid rather than `runuser -u <name>`.
 
 It also covers failures from before it started. At startup it reads the
 kernel log backlog and repairs straight away if the last `DSI link not
-ready` in it comes after the last `reprobe complete` (from
-`kernel/minibook-dsi-reinit/`) and the last `PM: suspend exit`, since
-either of those re-enables the panel. That catches the boots where the
-module's own reprobe fails (see `docs/findings.md`, finding 11), which
-happens a few seconds before this service starts. A restart mid-session
+ready` in it comes after the last `reprobe complete` (from the
+retired `minibook-dsi-reinit` module) and the last `PM: suspend exit`, since
+either of those re-enables the panel. That catches
+failures at boot, which happen a few seconds before this service starts. A restart mid-session
 can repeat a repair for an error that was already cleared, costing one
 extra blank/unblank.
 
 ## STATUS
 
-Validated on real hardware against an induced trigger, not yet against a
-natural idle-blank. In 20 induced blank/unblank cycles with the repair
+In 20 induced blank/unblank cycles with the repair
 enabled, all 9 detected failures cleared on the first attempt with no
-corruption visible on screen. The retry-up-to-5 path is covered by unit
-tests but has not been exercised on hardware, and nine events in one
-session is a small sample. See `docs/findings.md`, finding 12.
+corruption visible on screen. In everyday use at 50 Hz, one
+boot logged 23 repairs, all cleared within three attempts. See `docs/findings.md`, finding 12.
 
-The startup backlog repair through GDM's greeter session has worked on
-one real boot so far (2026-09-24 19:45). The reprobe failed at 5.3 s,
+Known issue: if the service starts before the greeter's session bus exists,
+its first attempt is wasted. On one boot it then cleared on the fourth of
+five attempts.
+
+The startup backlog repair through GDM's greeter session was first confirmed on
+2026-09-24 19:45. The reprobe failed at 5.3 s,
 the daemon started at 12.9 s, found the error and reported it cleared
 after 1 attempt at 15.2 s. The user saw the corruption clear once GDM
 started. Before that, the startup rule was replayed offline against the
