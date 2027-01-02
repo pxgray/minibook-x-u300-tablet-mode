@@ -16,11 +16,11 @@ including the Tablet-to-Laptop screen-rotation reset.
 ## AI usage
 
 This project was built in an interactive session with Claude (Anthropic's
-Claude Sonnet 5, via Claude Code): Claude disassembled the DSDT, proposed
+Claude Sonnet 5, and later Opus 5.6, via Claude Code): Claude disassembled the DSDT, proposed
 the architecture, and wrote the scripts, the daemon in
-[`daemon/`](daemon/), and the two DSI-corruption fixes
-([`kernel/minibook-dsi-reinit/`](kernel/minibook-dsi-reinit/) and
-[`dsi-blank-retry/`](dsi-blank-retry/)) (an agentic multi-pass
+[`daemon/`](daemon/), and the DSI-corruption
+repair tools ([`dsi-blank-retry/`](dsi-blank-retry/) and a since-retired
+kernel module) (an agentic multi-pass
 implement-and-review process, with separate implementer and reviewer
 passes cross-checking each other's work). Every command that touched live
 hardware was run either by the repo owner or by Claude with the owner's
@@ -139,52 +139,59 @@ doesn't cancel suspend (only keyboard/touchpad input does). See
 [`kernel/minibook-lid-wake/README.md`](kernel/minibook-lid-wake/) for
 build and DKMS install steps, and
 [`docs/findings.md`](docs/findings.md), finding 10, for why it's needed
-and its validation status (one 18-minute soak test passed; longer-term
-validation still open).
+and its validation status (22 lid-open resumes logged, after sleeps of up
+to 60 hours).
 
-**6. (Optional) Install the dsi-reinit module:** also unrelated to
-`minibookd` itself, but fixes a separate bug on this hardware where the
-screen intermittently boots into a corrupted state. Same DKMS pattern as
-the lid-wake module above:
+**6. (Recommended) Run the panel at 60 Hz:** unrelated to `minibookd`
+itself, but fixes the corrupted or striped screen this hardware can show at
+boot or after the screen blanks (`DSI link not ready` in the kernel log).
+Nothing is flashed: `i915` loads a modified copy of the firmware's panel
+table (VBT) at boot. The method and the script come from the
+[ArchWiki page for this model](https://wiki.archlinux.org/title/Chuwi_MiniBook_X_U300#Screen_corruption)
+and [minibookx-ctl](https://github.com/ishad0w/minibookx-ctl).
 
-```sh
-sudo mkdir -p /usr/src/minibook-dsi-reinit-0.1
-sudo cp kernel/minibook-dsi-reinit/{minibook_dsi_reinit.c,Kbuild,Makefile,dkms.conf} /usr/src/minibook-dsi-reinit-0.1/
-sudo dkms add -m minibook-dsi-reinit -v 0.1
-sudo dkms build -m minibook-dsi-reinit -v 0.1
-sudo dkms install -m minibook-dsi-reinit -v 0.1
-```
-
-Unlike lid-wake, this module must also be embedded in the initramfs to
-have any chance of working, since `i915` binds before
-`/etc/modules-load.d` would ever load it:
+The panel's rated maximum refresh rate is unknown, and 60 Hz raises its
+pixel clock by about 20%. Keep a second kernel without the new parameter to
+boot from if the screen is unusable.
 
 ```sh
-# /etc/mkinitcpio.conf
-MODULES=(... minibook_dsi_reinit)
+sudo cat /sys/kernel/debug/dri/0000:00:02.0/i915_vbt > stock-u300.vbt
+curl -LO https://raw.githubusercontent.com/ishad0w/minibookx-ctl/be3c1366f0a87a54d95431131aec97475dc0bf10/contrib/vbt/build_vbt.py
+python3 build_vbt.py --input stock-u300.vbt --output generated-vbt
+sudo install -Dm644 generated-vbt/chuwi-u300-60.bin /usr/lib/firmware/i915/chuwi-u300-60.bin
+echo 'FILES+=(/usr/lib/firmware/i915/chuwi-u300-60.bin)' | sudo tee /etc/mkinitcpio.conf.d/60-chuwi-u300-vbt.conf
 ```
+
+The script refuses a panel table it does not recognise. If that happens,
+stop here and use step 7 instead. Otherwise add
+`i915.vbt_firmware=i915/chuwi-u300-60.bin` to the kernel command line in
+your bootloader, rebuild the initramfs (`sudo mkinitcpio -P`, or
+`sudo limine-mkinitcpio` with CachyOS's Limine setup) and reboot. Keep
+`stock-u300.vbt`. The kernel logs `Setting dangerous option vbt_firmware`,
+which is expected.
+
+**Before a BIOS update**, remove that parameter and reboot, then rebuild the
+file from the new firmware's table afterwards. To undo the change, remove
+the parameter first, then delete `/etc/mkinitcpio.conf.d/60-chuwi-u300-vbt.conf`
+and `/usr/lib/firmware/i915/chuwi-u300-60.bin`, then rebuild the initramfs.
+
+If you installed the older `minibook-dsi-reinit` module, remove it: it is
+retired, and it reprobes the GPU on every boot whether or not anything
+failed.
 
 ```sh
-# /etc/modprobe.d/minibook-dsi-reinit.conf
-options minibook_dsi_reinit active=1
+sudo dkms remove minibook-dsi-reinit/0.1 --all
+sudo rm -rf /usr/src/minibook-dsi-reinit-0.1 /etc/modprobe.d/minibook-dsi-reinit.conf
+# also take minibook_dsi_reinit out of MODULES=() in /etc/mkinitcpio.conf,
+# then rebuild the initramfs
 ```
 
-```sh
-sudo mkinitcpio -P
-```
+See [`docs/findings.md`](docs/findings.md), finding 14, for the evidence.
 
-See [`kernel/minibook-dsi-reinit/README.md`](kernel/minibook-dsi-reinit/)
-for the full procedure (including the dry-run Phase 1 step recommended
-before enabling `active=1`), and
-[`docs/findings.md`](docs/findings.md), finding 11, for why it's needed
-and its validation status (three consecutive clean cold boots; longer-term
-soak testing still open).
-
-**7. (Optional) Install the dsi-blank-retry daemon:** also unrelated to
-`minibookd` itself, but fixes the same DSI panel corruption when it
-appears after GNOME's idle screen-blank rather than at boot (which
-`minibook-dsi-reinit` cannot cover). It is a small Rust service run as
-root, so build and install it separately from `minibookd`:
+**7. (Fallback) Install the dsi-blank-retry daemon:** only needed if you stay
+at 50 Hz. It does not prevent the corruption; it watches for the error and
+repairs the screen afterwards. It is a small Rust service run as root, so
+build and install it separately from `minibookd`:
 
 ```sh
 cd dsi-blank-retry
@@ -198,10 +205,8 @@ sudo systemctl enable --now dsi-blank-retry
 
 It starts in detect-and-log-only mode; see
 [`dsi-blank-retry/README.md`](dsi-blank-retry/) for enabling the real
-repair, and [`docs/findings.md`](docs/findings.md), finding 12, for why
-it's needed and its validation status (9 of 9 induced failures cleared
-on the first retry; a natural idle-blank hasn't yet been observed with
-it running).
+repair, and [`docs/findings.md`](docs/findings.md), finding 12, for its
+evidence.
 
 **8. Verify:** fold the hinge into a Tablet-range position (see the
 Laptop/Tablet ranges in [`docs/findings.md`](docs/findings.md), finding 5)
@@ -261,23 +266,18 @@ baseline it was tested against, are in [`docs/findings.md`](docs/findings.md).
     no wake resource (`_PRW`/`_PSW`) in this unit's DSDT at all -- fixed by
     [`kernel/minibook-lid-wake/`](kernel/minibook-lid-wake/), a small
     out-of-tree module that force-arms the EC's GPE for wake instead,
-    adapted from the Microsoft Surface line's identical fix. Confirmed
-    working (lid-open resumes the system) and no spurious wakes over an
-    18-minute closed-lid soak test; longer-term validation still open.
+    adapted from the Microsoft Surface line's identical fix. Of
+    25 later resumes in the journal, 22 came with the lid opening, after
+    sleeps of up to 60 hours; what caused the other 3 is unknown.
 11. An intermittent DSI panel-init failure at boot (`[drm] *ERROR* DSI
-    link not ready`, previously only fixable by a manual sleep/wake) is
-    fixed by [`kernel/minibook-dsi-reinit/`](kernel/minibook-dsi-reinit/),
-    a module that forces one `i915` driver reprobe (the same recovery
-    sleep/wake performs) within about three seconds of boot. Confirmed
-    working across three consecutive real cold boots, each reproducing
-    the actual bug and clearing it automatically (under a second from
-    failure to fixed) with no visible corruption; longer-term soak
-    testing still open. Later boots showed the reprobe's own panel enable
-    fails too, 3 times in 9, which the module cannot detect.
+    link not ready`) was first worked around by
+    [`minibook-dsi-reinit`](https://github.com/pxgray/minibook-x-u300-tablet-mode/tree/v0.2.0/kernel/minibook-dsi-reinit),
+    a module that forced one `i915` driver reprobe. The reprobe sometimes
+    failed too. Now retired in favor of finding 14.
 12. The same DSI failure also occurs at runtime after GNOME's idle
     screen-blank (it never coincides with a real suspend/resume; GNOME
     toggling Mutter's `PowerSaveMode` reproduces it in roughly a third of
-    cycles), which the boot-time module cannot fix. Fixed by
+    cycles), which the boot-time module could not fix. Repaired after the fact by
     [`dsi-blank-retry/`](dsi-blank-retry/), a small root service that
     watches `/dev/kmsg` and retries the same `PowerSaveMode` toggle until
     the error stops. In 20 induced blank/unblank cycles, 9 failures were
@@ -293,6 +293,12 @@ baseline it was tested against, are in [`docs/findings.md`](docs/findings.md).
     all left pc8/pc10 at 0%. The limit is a hidden setup option
     (`CpuSetup` offset `0x4B`, firmware default C6), read from a
     read-only BIOS dump; it has deliberately not been changed.
+14. Running the panel at 60 Hz instead of 50 Hz prevents the DSI failures
+    in findings 11 and 12: 0 errors in 30 induced blank/unblank cycles
+    (against 10 and 11 in two runs at 50 Hz), and 0 over 4 boots, 7
+    sleep/wake cycles and about 6 hours of ordinary use. The cause reported
+    by others is that the link needs slightly longer than `i915` waits at
+    50 Hz; that timing was not measured here.
 
 ## Contributing
 
